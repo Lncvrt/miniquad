@@ -8,7 +8,7 @@ use {
         event::{EventHandler, MouseButton},
         native::{
             apple::{apple_util::*, frameworks::*},
-            gl, NativeDisplayData, Request,
+            NativeDisplayData, Request,
         },
         native_display, CursorIcon,
     },
@@ -27,6 +27,7 @@ pub struct MacosDisplay {
     window: ObjcId,
     view: ObjcId,
     gl_context: ObjcId,
+    angle: Option<crate::native::angle::Angle>,
     fullscreen: bool,
     occluded: bool,
     // [NSCursor hide]/unhide calls should be balanced
@@ -223,6 +224,11 @@ impl MacosDisplay {
             d.dpi_scale = (backing_size.width / bounds.size.width) as f32;
         }
 
+        if self.angle.is_some() {
+            let layer: ObjcId = msg_send![self.view, layer];
+            let () = msg_send![layer, setContentsScale: d.dpi_scale as f64];
+        }
+
         let bounds: NSRect = msg_send![self.view, bounds];
         let screen_width = (bounds.size.width as f32 * d.dpi_scale) as i32;
         let screen_height = (bounds.size.height as f32 * d.dpi_scale) as i32;
@@ -405,7 +411,7 @@ pub fn define_cocoa_window_delegate() -> *const Class {
 
     extern "C" fn window_did_move(this: &Object, _: Sel, _: ObjcId) {
         let payload = get_window_payload(this);
-        if payload.gl_context.is_null() {
+        if payload.event_handler.is_none() {
             // Startup: the gl_context has not yet been created.
             return;
         }
@@ -413,7 +419,9 @@ pub fn define_cocoa_window_delegate() -> *const Class {
             event_handler.window_minimized_event();
         }
         unsafe {
-            msg_send_![payload.gl_context, update];
+            if payload.gl_context != nil {
+                msg_send_![payload.gl_context, update];
+            }
         }
     }
 
@@ -1006,59 +1014,11 @@ unsafe fn create_opengl_view(
     sample_count: i32,
     high_dpi: bool,
 ) -> ObjcId {
-    use NSOpenGLPixelFormatAttribute::*;
-
-    let mut attrs: Vec<u32> = vec![];
-
-    attrs.push(NSOpenGLPFAAccelerated as _);
-    attrs.push(NSOpenGLPFADoubleBuffer as _);
-    attrs.push(NSOpenGLPFAOpenGLProfile as _);
-    attrs.push(NSOpenGLPFAOpenGLProfiles::NSOpenGLProfileVersion3_2Core as _);
-    attrs.push(NSOpenGLPFAColorSize as _);
-    attrs.push(24);
-    attrs.push(NSOpenGLPFAAlphaSize as _);
-    attrs.push(8);
-    attrs.push(NSOpenGLPFADepthSize as _);
-    attrs.push(24);
-    attrs.push(NSOpenGLPFAStencilSize as _);
-    attrs.push(8);
-    if sample_count > 1 {
-        attrs.push(NSOpenGLPFAMultisample as _);
-        attrs.push(NSOpenGLPFASampleBuffers as _);
-        attrs.push(1 as _);
-        attrs.push(NSOpenGLPFASamples as _);
-        attrs.push(sample_count as _);
-    } else {
-        attrs.push(NSOpenGLPFASampleBuffers as _);
-        attrs.push(0);
-    }
-    attrs.push(0);
-
-    let glpixelformat_obj = msg_send_![class!(NSOpenGLPixelFormat), alloc];
-    let glpixelformat_obj = msg_send_![glpixelformat_obj, initWithAttributes: attrs.as_ptr()];
-    assert!(!glpixelformat_obj.is_null());
-
+    let _ = (display, sample_count, high_dpi);
     let view_class = define_opengl_view_class();
     let view: ObjcId = msg_send![view_class, alloc];
     let view: ObjcId = msg_send![view, init];
-
-    let gl_context = msg_send_![class!(NSOpenGLContext), alloc];
-
-    display.gl_context = msg_send![gl_context, initWithFormat: glpixelformat_obj shareContext: nil];
-
-    // Set the swap interval to 0 to disable vsync, because we're using CVDisplayLink for frame pacing
-    // and we don't want to have an extra vsync delay on top of that.
-    let mut swap_interval = 0;
-    let () = msg_send![display.gl_context,
-                setValues:&mut swap_interval
-                forParameter:NSOpenGLContextParameterSwapInterval];
-
-    if high_dpi {
-        let () = msg_send![view, setWantsBestResolutionOpenGLSurface: YES];
-    } else {
-        let () = msg_send![view, setWantsBestResolutionOpenGLSurface: NO];
-    }
-
+    let () = msg_send![view, setWantsLayer: YES];
     view
 }
 
@@ -1286,7 +1246,9 @@ unsafe fn perform_redraw(
         }
         match apple_gfx_api {
             AppleGfxApi::OpenGl => {
-                msg_send_!(display.gl_context, flushBuffer);
+                if let Some(angle) = display.angle.as_ref() {
+                    angle.swap_buffers();
+                }
             }
             AppleGfxApi::Metal => {
                 if !in_draw_rect {
@@ -1314,6 +1276,7 @@ where
         view: std::ptr::null_mut(),
         window: std::ptr::null_mut(),
         gl_context: std::ptr::null_mut(),
+        angle: None,
         fullscreen: false,
         occluded: false,
         cursor_shown: true,
@@ -1401,24 +1364,27 @@ where
     display.window = window;
     display.view = view;
 
-    // cannot place it to create_opengl_view, because it should be called after setContentView
-    if conf.platform.apple_gfx_api == AppleGfxApi::OpenGl {
-        msg_send_![display.gl_context, setView:view];
-        msg_send_![display.gl_context, makeCurrentContext];
-
-        gl::load_gl_funcs(|proc| {
-            let name = std::ffi::CString::new(proc).unwrap();
-
-            get_proc_address(name.as_ptr() as _)
-        });
-    }
-
     let () = msg_send![window, setContentView: view];
     let () = msg_send![window, makeFirstResponder: view];
 
     let _ = display.update_dimensions();
 
     assert!(!view.is_null());
+
+    // Created after setContentView so the view already has its layer.
+    if conf.platform.apple_gfx_api == AppleGfxApi::OpenGl {
+        let layer: ObjcId = msg_send![view, layer];
+        assert!(!layer.is_null());
+        let dpi = native_display().lock().unwrap().dpi_scale as f64;
+        let () = msg_send![layer, setContentsScale: dpi];
+        // Swap interval 0: CVDisplayLink already paces frames.
+        display.angle = Some(crate::native::angle::Angle::new(
+            std::ptr::null_mut(),
+            layer as _,
+            conf.sample_count,
+            0,
+        ));
+    }
 
     let () = msg_send![window, center];
     let () = msg_send![window, setAcceptsMouseMovedEvents: YES];

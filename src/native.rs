@@ -87,6 +87,9 @@ pub trait Clipboard: Send + Sync {
 
 pub mod module;
 
+#[cfg(any(target_os = "macos", windows))]
+pub mod angle;
+
 #[cfg(target_os = "linux")]
 pub mod linux_x11;
 

@@ -115,6 +115,7 @@ pub(crate) struct WindowsDisplay {
     msg_dc: HDC,
     wnd: HWND,
     dc: HDC,
+    angle: Option<std::rc::Rc<crate::native::angle::Angle>>,
     event_handler: Option<Box<dyn EventHandler>>,
     modal_resizing_timer: usize,
     update_requested: bool,
@@ -248,9 +249,6 @@ impl WindowsDisplay {
     fn set_window_position(&mut self, new_x: u32, new_y: u32) {
         let mut rect: RECT = unsafe { std::mem::zeroed() };
         if unsafe { GetClientRect(self.wnd, &mut rect as *mut _ as _) } != 0 {
-            let mut new_rect = rect;
-            new_rect.right = new_rect.right - new_rect.left + new_x as i32;
-            new_rect.bottom = new_rect.bottom - new_rect.top + new_y as i32;
             unsafe {
                 SetWindowPos(
                     self.wnd,
@@ -732,7 +730,9 @@ unsafe extern "system" fn win32_wndproc(
                 payload.event_handler.as_mut().unwrap().update();
                 payload.event_handler.as_mut().unwrap().draw();
 
-                SwapBuffers(payload.dc);
+                if let Some(angle) = payload.angle.as_ref() {
+                    angle.swap_buffers();
+                }
             }
         }
         WM_EXITSIZEMOVE | WM_EXITMENULOOP => {
@@ -1192,6 +1192,7 @@ where
             wnd,
             dc,
             event_handler: None,
+            angle: None,
             modal_resizing_timer: 0,
             update_requested: true,
         };
@@ -1208,14 +1209,13 @@ where
 
         display.update_dimensions(wnd);
 
-        let mut wgl = wgl::Wgl::new(&mut display);
-        let gl_ctx = wgl.create_context(
-            &mut display,
+        let angle = std::rc::Rc::new(crate::native::angle::Angle::new(
+            std::ptr::null_mut(),
+            wnd as _,
             conf.sample_count,
             conf.platform.swap_interval.unwrap_or(1),
-        );
-
-        super::gl::load_gl_funcs(|proc| display.get_proc_address(proc));
+        ));
+        display.angle = Some(angle.clone());
 
         // IMPORTANT: Show window AFTER WGL context is created
         // This ensures IME initializes correctly when window gains focus
@@ -1284,14 +1284,15 @@ where
                 display.event_handler.as_mut().unwrap().update();
                 display.event_handler.as_mut().unwrap().draw();
 
-                SwapBuffers(display.dc);
+                angle.swap_buffers();
             }
             if crate::native_display().lock().unwrap().quit_requested {
                 PostMessageW(display.wnd, WM_CLOSE, 0, 0);
             }
         }
 
-        (display.libopengl32.wglDeleteContext)(gl_ctx);
+        display.angle = None;
+        drop(angle);
         DestroyWindow(wnd);
     }
 }
