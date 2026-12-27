@@ -1377,12 +1377,11 @@ where
         assert!(!layer.is_null());
         let dpi = native_display().lock().unwrap().dpi_scale as f64;
         let () = msg_send![layer, setContentsScale: dpi];
-        // Swap interval 0: CVDisplayLink already paces frames.
         display.angle = Some(crate::native::angle::Angle::new(
             std::ptr::null_mut(),
             layer as _,
             conf.sample_count,
-            0,
+            conf.platform.swap_interval.unwrap_or(1),
         ));
     }
 
